@@ -1,0 +1,31 @@
+# Build outputs & Apple signing artifacts
+.build/
+build/
+dist/
+out/
+*.ipa
+*.app/
+*.xcarchive/
+*.dSYM/
+*.mobileprovision
+*.p12
+*.cer
+*.pem
+Assets.car
+
+# Backups & runtime state
+backups/
+*-backup-*/
+*.backup/
+reclaim_status.txt
+audit-*.json
+
+# Python & OS
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+*.swp
+*.swo
