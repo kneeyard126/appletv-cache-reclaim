@@ -73,23 +73,27 @@ Apple TV 4K（A15 芯片）其实是台被严重低估的客厅游戏机——�
 # 1. 查看所有子命令说明
 python3 cli/tvos_cache_reclaim.py --help
 
-# 2. Phase 0：只读审计当前空间与已装应用
+# 2. Phase 0：只读审计当前空间、已装应用及多容器批量容量汇总
 python3 cli/tvos_cache_reclaim.py audit \
   --device "Living Room Apple TV" \
+  --bundle-id "com.example.mediaapp" \
+  --bundle-id "com.example.gameport" \
   --json-out ./backups/before-audit.json
 
-# 3. Phase 0：备份把重要数据放在 Library/Caches 里的应用容器
+# 3. Phase 0：备份把重要数据放在 Library/Caches 里的应用容器（输出批量容器大小 JSON）
 python3 cli/tvos_cache_reclaim.py backup \
   --device "Living Room Apple TV" \
   --bundle-id "com.example.mediaapp" \
   --exclude-glob "*.img" \
-  --out ./backups/pre-purge
+  --out ./backups/pre-purge \
+  --json-out ./backups/backup-report.json
 
 # 4. 编译临时前台 tvOS 回收工具（自动编译分层 Assets.car 图标）
-#    先用 --unsigned 仅验证编译通过：
+#    支持 --incremental 基于 SHA-256 指纹增量复用未改动的 Assets.car 与二进制：
 python3 cli/tvos_cache_reclaim.py build \
   --out ./build \
   --bundle-id "com.example.appletv.cachereclaim" \
+  --incremental \
   --unsigned
 
 #    或直接使用 Apple Development 证书和描述文件签名：

@@ -47,10 +47,14 @@ under low-storage pressure (and some tvOS apps/emulators store saves or user
 state inside `Library/Caches`), you **must** back up critical containers before
 reclamation:
 
-1. Run read-only audit and save the pre-purge baseline JSON:
+1. Run read-only audit (optionally passing repeatable `--bundle-id` to inspect
+   multi-bundle container & `Library/Caches` sizes in batch) and save the
+   machine-readable pre-purge baseline JSON (`--json-out` is supported across
+   all subcommands: `audit`, `backup`, `build`, `reclaim`, `verify`):
    ```bash
    python3 cli/tvos_cache_reclaim.py audit \
      --device "<APPLE_TV_DEVICE>" \
+     --bundle-id "<APP_BUNDLE_ID_1>" \
      --json-out ./backups/before-audit.json
    ```
 2. Back up every app container that may hold saves, profiles, or preferences

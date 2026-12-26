@@ -66,9 +66,11 @@ Under low-storage pressure, tvOS `CacheDelete` is allowed to purge **any** app's
 # 1. Inspect available commands
 python3 cli/tvos_cache_reclaim.py --help
 
-# 2. Phase 0: Audit current storage & installed apps (read-only)
+# 2. Phase 0: Audit current storage, installed apps, & optional batch container sizes (read-only)
 python3 cli/tvos_cache_reclaim.py audit \
   --device "Living Room Apple TV" \
+  --bundle-id "com.example.mediaapp" \
+  --bundle-id "com.example.gameport" \
   --json-out ./backups/before-audit.json
 
 # 3. Phase 0: Back up any app containers that hold important data in Library/Caches
@@ -76,13 +78,15 @@ python3 cli/tvos_cache_reclaim.py backup \
   --device "Living Room Apple TV" \
   --bundle-id "com.example.mediaapp" \
   --exclude-glob "*.img" \
-  --out ./backups/pre-purge
+  --out ./backups/pre-purge \
+  --json-out ./backups/backup-report.json
 
 # 4. Build the temporary foreground tvOS reclaim utility (includes compiled Assets.car icons)
-#    Use --unsigned to test compilation without signing:
+#    Add --incremental to reuse unchanged Assets.car & arm64 binary via SHA-256 build stamps:
 python3 cli/tvos_cache_reclaim.py build \
   --out ./build \
   --bundle-id "com.example.appletv.cachereclaim" \
+  --incremental \
   --unsigned
 
 #    Or sign directly with your Apple Development identity & provisioning profile:

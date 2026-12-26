@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apple TV Cache Reclaim CLI (100% Apple-Public APIs, Zero External Dependencies).
+"""Apple TV Cache Reclaim CLI v1.1.0 (100% Apple-Public APIs, Zero External Dependencies).
 
 Safely reclaims tvOS CacheDelete-marked purgeable system caches (such as
 previously downloaded 4K HDR Aerial screensaver videos) using standard Xcode
@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import uuid
 import zipfile
 
+TOOL_VERSION = "1.1.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = REPO_ROOT / "app"
 
@@ -75,6 +76,17 @@ class WaveConfig:
         if authorized:
             env["RECLAIM_AUTHORIZED"] = "1"
         return env
+
+
+def write_json_out(json_out: Optional[str], payload: Dict[str, Any]) -> None:
+    """Atomically write structured machine-readable JSON report when --json-out is given."""
+    if not json_out:
+        return
+    out_path = Path(json_out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp_path.replace(out_path)
 
 
 def validate_wave_config(cfg: WaveConfig, *, strict: bool = False) -> WaveConfig:
@@ -213,8 +225,8 @@ def render_info_plist(
     min_os_version: str,
     sdk_version: str,
     sdk_name: str,
-    version: str = "1.0.0",
-    build_number: str = "1",
+    version: str = "1.1.0",
+    build_number: str = "2",
 ) -> str:
     """Render Info.plist.template and verify it produces a valid tvOS plist."""
     if not re.match(r"^[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z0-9-]+$", bundle_id):
@@ -263,7 +275,7 @@ def derive_signing_entitlements(profile_plist: Dict[str, Any], bundle_id: str) -
     if pattern_bid == "*":
         concrete_app_id = f"{prefix}.{bundle_id}"
     elif pattern_bid.endswith(".*"):
-        base = pattern_bid[:-1]  # keeps trailing dot
+        base = pattern_bid[:-1]
         if not bundle_id.startswith(base):
             raise ReclaimError(
                 f"Bundle ID '{bundle_id}' does not match profile application-identifier '{app_id_pattern}'."
@@ -300,11 +312,7 @@ def inspect_app_bundle_id(app_bundle: Path) -> str:
 
 
 def resolve_installable_app(app_path: Path, extract_root: Path) -> Tuple[Path, str]:
-    """Return a ready-to-install .app bundle path and its CFBundleIdentifier.
-
-    Accepts either a `.app` directory or a signed `.ipa` archive (safely unpacked
-    into `extract_root` with path-traversal protection).
-    """
+    """Return a ready-to-install .app bundle path and its CFBundleIdentifier."""
     if not app_path.exists():
         raise ReclaimError(f"App bundle or IPA not found: {app_path}")
 
@@ -348,6 +356,131 @@ def sha256_file(path: Path) -> Tuple[str, int]:
     return h.hexdigest(), total
 
 
+def compute_build_stamps(
+    *,
+    make_icon_path: Path,
+    main_m_path: Path,
+    min_os: str,
+    sdk_version: str,
+    executable_name: str,
+) -> Dict[str, str]:
+    """Compute deterministic SHA-256 build stamps for incremental Assets.car and binary caching."""
+    icon_sha, _ = sha256_file(make_icon_path)
+    main_sha, _ = sha256_file(main_m_path)
+    assets_key = f"icon={icon_sha}|min_os={min_os}|sdk={sdk_version}"
+    binary_key = f"main={main_sha}|min_os={min_os}|sdk={sdk_version}|exe={executable_name}"
+    return {
+        "assets_stamp": hashlib.sha256(assets_key.encode("utf-8")).hexdigest(),
+        "binary_stamp": hashlib.sha256(binary_key.encode("utf-8")).hexdigest(),
+    }
+
+
+def _classify_container_file_records(
+    bundle_id: str,
+    records: Sequence[Tuple[str, int]],
+    *,
+    top_n: int = 5,
+) -> Dict[str, Any]:
+    """Aggregate (relative_path, byte_size) records into a structured container size breakdown."""
+    total_bytes = 0
+    caches_bytes = 0
+    preferences_bytes = 0
+    other_bytes = 0
+
+    for rel, size in records:
+        norm = rel.lstrip("/")
+        total_bytes += size
+        if norm.startswith("Library/Caches/") or norm.startswith("Caches/"):
+            caches_bytes += size
+        elif norm.startswith("Library/Preferences/") or norm.startswith("Preferences/"):
+            preferences_bytes += size
+        else:
+            other_bytes += size
+
+    largest = sorted(records, key=lambda item: (-item[1], item[0]))[:top_n]
+    return {
+        "bundle_id": bundle_id,
+        "file_count": len(records),
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / 1e6, 3),
+        "caches_bytes": caches_bytes,
+        "caches_mb": round(caches_bytes / 1e6, 3),
+        "preferences_bytes": preferences_bytes,
+        "other_bytes": other_bytes,
+        "largest_files": [{"path": p, "size_bytes": s} for p, s in largest],
+    }
+
+
+def summarize_batch_containers(per_bundle: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate multiple per-bundle container summaries into a batch report."""
+    batch_total = sum(int(b.get("total_bytes", 0)) for b in per_bundle)
+    batch_caches = sum(int(b.get("caches_bytes", 0)) for b in per_bundle)
+    batch_prefs = sum(int(b.get("preferences_bytes", 0)) for b in per_bundle)
+    batch_files = sum(int(b.get("file_count", 0)) for b in per_bundle)
+    return {
+        "bundle_count": len(per_bundle),
+        "batch_file_count": batch_files,
+        "batch_total_bytes": batch_total,
+        "batch_total_mb": round(batch_total / 1e6, 3),
+        "batch_total_gb": round(batch_total / 1e9, 3),
+        "batch_caches_bytes": batch_caches,
+        "batch_caches_mb": round(batch_caches / 1e6, 3),
+        "batch_preferences_bytes": batch_prefs,
+        "bundles": list(per_bundle),
+    }
+
+
+def summarize_local_containers(
+    root_dir: Path,
+    bundles: Sequence[str],
+    *,
+    exclude_globs: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Compute a multi-bundle batch container size summary from local backed-up directories."""
+    per_bundle: List[Dict[str, Any]] = []
+    for bid in sorted(set(bundles)):
+        bdir = root_dir / bid
+        records: List[Tuple[str, int]] = []
+        if bdir.is_dir():
+            for fp in sorted(bdir.rglob("*")):
+                if not fp.is_file():
+                    continue
+                rel = fp.relative_to(bdir).as_posix()
+                if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(fp.name, pat) for pat in exclude_globs):
+                    continue
+                records.append((rel, fp.stat().st_size))
+        per_bundle.append(_classify_container_file_records(bid, records))
+    return summarize_batch_containers(per_bundle)
+
+
+def parse_devicectl_files_summary(bundle_id: str, files_json: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse `devicectl device info files --json-output` for one appDataContainer."""
+    raw_files = files_json.get("result", {}).get("files", [])
+    records: List[Tuple[str, int]] = []
+    if isinstance(raw_files, list):
+        for item in raw_files:
+            if not isinstance(item, dict):
+                continue
+            res = item.get("resources") if isinstance(item.get("resources"), dict) else {}
+            is_dir = item.get("isDirectory")
+            if is_dir is None:
+                is_dir = res.get("isDirectory")
+            if is_dir is True:
+                continue
+            rel = item.get("relativePath") or item.get("path") or item.get("name")
+            size = item.get("size")
+            if size is None:
+                size = item.get("byteSize")
+            if size is None:
+                size = res.get("fileSize") or res.get("totalFileAllocatedSize") or 0
+            if isinstance(rel, str) and rel:
+                try:
+                    records.append((rel, max(0, int(size))))
+                except (TypeError, ValueError):
+                    records.append((rel, 0))
+    return _classify_container_file_records(bundle_id, records)
+
+
 def create_backup_manifest(
     backup_dir: Path,
     *,
@@ -367,7 +500,8 @@ def create_backup_manifest(
     total_bytes = 0
     bundle_file_counts: Dict[str, int] = {}
 
-    for bid in sorted(set(bundles)):
+    sorted_bundles = sorted(set(bundles))
+    for bid in sorted_bundles:
         bdir = backup_dir / bid
         count = 0
         if bdir.is_dir():
@@ -384,13 +518,17 @@ def create_backup_manifest(
                 sha_lines.append(f"{digest}  {size:>12d}  {rel}")
         bundle_file_counts[bid] = count
 
+    container_summary = summarize_local_containers(backup_dir, sorted_bundles, exclude_globs=exclude_globs)
+
     manifest: Dict[str, Any] = {
         "schema_version": 2,
+        "tool_version": TOOL_VERSION,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "device_identifier": device_identifier,
         "source": source,
-        "bundles": sorted(set(bundles)),
+        "bundles": sorted_bundles,
         "bundle_file_counts": bundle_file_counts,
+        "container_summary": container_summary,
         "file_count": len(entries),
         "total_bytes": total_bytes,
         "files": entries,
@@ -621,6 +759,55 @@ def summarize_storage_delta(before: Dict[str, Any], after: Dict[str, Any]) -> Di
     }
 
 
+def build_audit_snapshot(
+    *,
+    details_json: Dict[str, Any],
+    apps_json: Dict[str, Any],
+    lockdown_disk: Optional[Dict[str, Any]],
+    container_summary: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Construct the structured v1.1.0 machine-readable audit report dictionary."""
+    stable_id, _ = extract_device_identity(details_json)
+    dev_props = details_json.get("result", {}).get("deviceProperties", {})
+    hw_props = details_json.get("result", {}).get("hardwareProperties", {})
+    installed = extract_installed_bundles(apps_json)
+
+    amt_avail = (lockdown_disk or {}).get("AmountDataAvailable")
+    amt_restore = (lockdown_disk or {}).get("AmountRestoreAvailable")
+    tot_avail = (lockdown_disk or {}).get("TotalDataAvailable")
+    tot_cap = (lockdown_disk or {}).get("TotalDataCapacity")
+    sys_cap = (lockdown_disk or {}).get("TotalSystemCapacity")
+
+    purgeable_bytes = (
+        (tot_avail - amt_avail)
+        if (isinstance(tot_avail, int) and isinstance(amt_avail, int))
+        else None
+    )
+
+    snapshot: Dict[str, Any] = {
+        "schema_version": "1.1.0",
+        "tool_version": TOOL_VERSION,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "device_name": dev_props.get("name"),
+        "os_version": dev_props.get("osVersionNumber"),
+        "model": hw_props.get("marketingName") or hw_props.get("productType"),
+        "device_id_hash": hashlib.sha256(stable_id.encode("utf-8")).hexdigest()[:16] if stable_id else None,
+        "installed_app_count": len(installed),
+        "installed_bundles": installed,
+        "amount_data_available_bytes": amt_avail,
+        "amount_data_available_gb": round(amt_avail / 1e9, 3) if isinstance(amt_avail, int) else None,
+        "amount_restore_available_bytes": amt_restore,
+        "total_data_available_bytes": tot_avail,
+        "total_data_available_gb": round(tot_avail / 1e9, 3) if isinstance(tot_avail, int) else None,
+        "purgeable_gap_bytes": purgeable_bytes,
+        "purgeable_gap_gb": round(purgeable_bytes / 1e9, 3) if isinstance(purgeable_bytes, int) else None,
+        "total_data_capacity_bytes": tot_cap,
+        "total_system_capacity_bytes": sys_cap,
+        "container_summary": container_summary,
+    }
+    return snapshot
+
+
 def run_cmd(
     cmd: Sequence[str],
     *,
@@ -696,40 +883,51 @@ def extract_installed_bundles(apps_json: Dict[str, Any]) -> List[str]:
     return sorted(set(bundles))
 
 
+def inspect_remote_containers(device: str, bundles: Sequence[str]) -> Dict[str, Any]:
+    """Inspect multiple appDataContainers read-only via `devicectl device info files`."""
+    per_bundle: List[Dict[str, Any]] = []
+    for bid in sorted(set(bundles)):
+        files_json = devicectl_json(
+            [
+                "device",
+                "info",
+                "files",
+                "--device",
+                device,
+                "--domain-type",
+                "appDataContainer",
+                "--domain-identifier",
+                bid,
+                "--recurse",
+            ],
+            timeout=90,
+        )
+        per_bundle.append(parse_devicectl_files_summary(bid, files_json))
+    return summarize_batch_containers(per_bundle)
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     details = devicectl_json(["device", "info", "details", "--device", args.device], timeout=45)
     apps_json = devicectl_json(
         ["device", "info", "apps", "--include-all-apps", "--device", args.device],
         timeout=45,
     )
-    stable_id, resolved_udid = extract_device_identity(details)
+    _, resolved_udid = extract_device_identity(details)
     target_udid = args.udid or resolved_udid
     lockdown_disk = query_lockdown_disk_usage(target_udid)
 
-    dev_props = details.get("result", {}).get("deviceProperties", {})
-    hw_props = details.get("result", {}).get("hardwareProperties", {})
-    installed = extract_installed_bundles(apps_json)
-
-    snapshot: Dict[str, Any] = {
-        "captured_at": datetime.now(timezone.utc).isoformat(),
-        "device_name": dev_props.get("name"),
-        "os_version": dev_props.get("osVersionNumber"),
-        "model": hw_props.get("marketingName") or hw_props.get("productType"),
-        "device_id_hash": hashlib.sha256(stable_id.encode("utf-8")).hexdigest()[:16] if stable_id else None,
-        "installed_app_count": len(installed),
-        "installed_bundles": installed,
-        "amount_data_available_bytes": (lockdown_disk or {}).get("AmountDataAvailable"),
-        "amount_restore_available_bytes": (lockdown_disk or {}).get("AmountRestoreAvailable"),
-        "total_data_available_bytes": (lockdown_disk or {}).get("TotalDataAvailable"),
-        "total_data_capacity_bytes": (lockdown_disk or {}).get("TotalDataCapacity"),
-        "total_system_capacity_bytes": (lockdown_disk or {}).get("TotalSystemCapacity"),
-    }
-
-    if args.json_out:
-        out_path = Path(args.json_out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
+    container_summary = (
+        inspect_remote_containers(args.device, args.bundle_id)
+        if getattr(args, "bundle_id", None)
+        else None
+    )
+    snapshot = build_audit_snapshot(
+        details_json=details,
+        apps_json=apps_json,
+        lockdown_disk=lockdown_disk,
+        container_summary=container_summary,
+    )
+    write_json_out(args.json_out, snapshot)
     print(json.dumps(snapshot, indent=2, sort_keys=True))
     return 0
 
@@ -786,15 +984,32 @@ def cmd_backup(args: argparse.Namespace) -> int:
             f"Backup copied 0 files from source '{args.source}' for bundles {bundles}. "
             "Verify the bundle IDs and --source path."
         )
+    report = {
+        "status": "BACKUP_OK",
+        "backup_dir": str(out_dir),
+        "manifest_path": str(out_dir / "manifest.json"),
+        "bundle_count": len(bundles),
+        "file_count": manifest["file_count"],
+        "total_bytes": manifest["total_bytes"],
+        "container_summary": manifest["container_summary"],
+    }
+    write_json_out(args.json_out, report)
     print(
         f"BACKUP_OK dir={out_dir} bundles={len(bundles)} files={manifest['file_count']} "
-        f"bytes={manifest['total_bytes']} manifest={out_dir / 'manifest.json'}"
+        f"bytes={manifest['total_bytes']} ({manifest['container_summary']['batch_total_mb']} MB) "
+        f"manifest={out_dir / 'manifest.json'}"
     )
     return 0
 
 
 def cmd_build(args: argparse.Namespace) -> int:
-    out_dir = Path(args.out).resolve()
+    raw_target = Path(args.out).resolve()
+    explicit_ipa_out: Optional[Path] = None
+    if raw_target.suffix.lower() == ".ipa":
+        explicit_ipa_out = raw_target
+        out_dir = raw_target.parent / f".build-{raw_target.stem}"
+    else:
+        out_dir = raw_target
     out_dir.mkdir(parents=True, exist_ok=True)
 
     sdk_path = run_cmd(["xcrun", "--sdk", "appletvos", "--show-sdk-path"], timeout=30).stdout.strip()
@@ -806,42 +1021,74 @@ def cmd_build(args: argparse.Namespace) -> int:
     assets_src = out_dir / "Assets.xcassets"
     partial_plist = out_dir / "assetcatalog_generated_info.plist"
     unsigned_ipa = out_dir / f"{args.executable_name}-unsigned.ipa"
+    stamp_file = out_dir / ".build_stamp.json"
 
-    shutil.rmtree(payload_dir, ignore_errors=True)
+    current_stamps = compute_build_stamps(
+        make_icon_path=APP_DIR / "make_icon.swift",
+        main_m_path=APP_DIR / "main.m",
+        min_os=args.min_os,
+        sdk_version=sdk_version,
+        executable_name=args.executable_name,
+    )
+
+    prev_stamps: Dict[str, Any] = {}
+    if args.incremental and stamp_file.is_file():
+        try:
+            prev_stamps = json.loads(stamp_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            prev_stamps = {}
+
+    if not args.incremental:
+        shutil.rmtree(payload_dir, ignore_errors=True)
     shutil.rmtree(assets_src, ignore_errors=True)
     if unsigned_ipa.exists():
         unsigned_ipa.unlink()
     app_bundle.mkdir(parents=True, exist_ok=True)
 
-    # 1. Generate layered tvOS icon + Top Shelf assets via CoreGraphics Swift script.
-    run_cmd(["swift", str(APP_DIR / "make_icon.swift"), str(assets_src)], timeout=60)
+    assets_car_path = app_bundle / "Assets.car"
+    binary_path = app_bundle / args.executable_name
 
-    # 2. Compile Assets.xcassets -> Assets.car using standard Xcode actool.
-    run_cmd(
-        [
-            "xcrun",
-            "actool",
-            "--compile",
-            str(app_bundle),
-            "--platform",
-            "appletvos",
-            "--target-device",
-            "tv",
-            "--minimum-deployment-target",
-            args.min_os,
-            "--app-icon",
-            "AppIcon",
-            "--output-partial-info-plist",
-            str(partial_plist),
-            "--errors",
-            "--warnings",
-            str(assets_src),
-        ],
-        timeout=90,
+    assets_reused = bool(
+        args.incremental
+        and assets_car_path.is_file()
+        and prev_stamps.get("assets_stamp") == current_stamps["assets_stamp"]
+    )
+    binary_reused = bool(
+        args.incremental
+        and binary_path.is_file()
+        and prev_stamps.get("binary_stamp") == current_stamps["binary_stamp"]
     )
 
-    # 3. Verify Assets.car contains real compiled App Icon assets.
-    asset_info = run_cmd(["xcrun", "assetutil", "--info", str(app_bundle / "Assets.car")], timeout=30).stdout
+    if not assets_reused:
+        # 1. Generate layered tvOS icon + Top Shelf assets via CoreGraphics Swift script.
+        run_cmd(["swift", str(APP_DIR / "make_icon.swift"), str(assets_src)], timeout=60)
+
+        # 2. Compile Assets.xcassets -> Assets.car using standard Xcode actool.
+        run_cmd(
+            [
+                "xcrun",
+                "actool",
+                "--compile",
+                str(app_bundle),
+                "--platform",
+                "appletvos",
+                "--target-device",
+                "tv",
+                "--minimum-deployment-target",
+                args.min_os,
+                "--app-icon",
+                "AppIcon",
+                "--output-partial-info-plist",
+                str(partial_plist),
+                "--errors",
+                "--warnings",
+                str(assets_src),
+            ],
+            timeout=90,
+        )
+
+    # 3. Always verify Assets.car contains real compiled App Icon assets.
+    asset_info = run_cmd(["xcrun", "assetutil", "--info", str(assets_car_path)], timeout=30).stdout
     if '"App Icon"' not in asset_info:
         raise ReclaimError("Compiled Assets.car is missing expected 'App Icon' entries.")
 
@@ -859,33 +1106,40 @@ def cmd_build(args: argparse.Namespace) -> int:
     info_plist_path.write_text(plist_xml, encoding="utf-8")
     run_cmd(["plutil", "-lint", str(info_plist_path)], timeout=20)
 
-    # 5. Compile arm64 appletvos binary using pure public frameworks.
-    binary_path = app_bundle / args.executable_name
-    run_cmd(
-        [
-            "xcrun",
-            "--sdk",
-            "appletvos",
-            "clang",
-            "-arch",
-            "arm64",
-            "-isysroot",
-            sdk_path,
-            f"-mtvos-version-min={args.min_os}",
-            "-fobjc-arc",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-framework",
-            "UIKit",
-            "-framework",
-            "Foundation",
-            str(APP_DIR / "main.m"),
-            "-o",
-            str(binary_path),
-        ],
-        timeout=90,
-    )
+    # 5. Compile arm64 appletvos binary using pure public frameworks (unless incrementally cached).
+    if not binary_reused:
+        run_cmd(
+            [
+                "xcrun",
+                "--sdk",
+                "appletvos",
+                "clang",
+                "-arch",
+                "arm64",
+                "-isysroot",
+                sdk_path,
+                f"-mtvos-version-min={args.min_os}",
+                "-fobjc-arc",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-framework",
+                "UIKit",
+                "-framework",
+                "Foundation",
+                str(APP_DIR / "main.m"),
+                "-o",
+                str(binary_path),
+            ],
+            timeout=90,
+        )
+
+    # Remove any stale code signature when producing an --unsigned build over an incremental cache.
+    if args.unsigned:
+        shutil.rmtree(app_bundle / "_CodeSignature", ignore_errors=True)
+        emb = app_bundle / "embedded.mobileprovision"
+        if emb.exists():
+            emb.unlink()
 
     # Optional direct codesign with derived provisioning entitlements.
     if not args.unsigned and args.identity:
@@ -934,25 +1188,39 @@ def cmd_build(args: argparse.Namespace) -> int:
         run_cmd(tokens, timeout=180)
         final_ipa = signed_ipa
 
+    if explicit_ipa_out is not None:
+        explicit_ipa_out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(final_ipa, explicit_ipa_out)
+        final_ipa = explicit_ipa_out
+
+    # Persist incremental build stamp only when --incremental was requested.
+    if args.incremental:
+        stamp_file.write_text(json.dumps(current_stamps, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    elif stamp_file.exists():
+        stamp_file.unlink()
+
     # Keep output directory tidy (remove intermediate source catalog).
     shutil.rmtree(assets_src, ignore_errors=True)
     if partial_plist.exists():
         partial_plist.unlink()
 
-    print(
-        json.dumps(
-            {
-                "status": "BUILD_OK",
-                "bundle_id": args.bundle_id,
-                "sdk": sdk_name,
-                "app_bundle": str(app_bundle),
-                "ipa": str(final_ipa),
-                "assets_car_bytes": (app_bundle / "Assets.car").stat().st_size,
-                "binary_bytes": binary_path.stat().st_size,
-            },
-            indent=2,
-        )
-    )
+    result = {
+        "status": "BUILD_OK",
+        "tool_version": TOOL_VERSION,
+        "bundle_id": args.bundle_id,
+        "sdk": sdk_name,
+        "app_bundle": str(app_bundle),
+        "ipa": str(final_ipa),
+        "assets_car_bytes": assets_car_path.stat().st_size,
+        "binary_bytes": binary_path.stat().st_size,
+        "incremental": bool(args.incremental),
+        "incremental_cache": {
+            "assets_reused": assets_reused,
+            "binary_reused": binary_reused,
+        },
+    }
+    write_json_out(args.json_out, result)
+    print(json.dumps(result, indent=2))
     return 0
 
 
@@ -1042,6 +1310,7 @@ def cmd_reclaim(args: argparse.Namespace) -> int:
                 resolved_bid = app_bid
         plan = {
             "dry_run": True,
+            "tool_version": TOOL_VERSION,
             "device": args.device,
             "app_path": args.app,
             "bundle_id": resolved_bid,
@@ -1050,13 +1319,13 @@ def cmd_reclaim(args: argparse.Namespace) -> int:
             "uninstall_after": not args.keep_installed,
             "reboot_after": args.reboot,
         }
+        write_json_out(args.json_out, plan)
         print(json.dumps(plan, indent=2))
         return 0
 
     if not args.app:
         raise ReclaimError("--app <path-to-signed-.app-or-.ipa> is required when not using --dry-run.")
 
-    # Resolve live CoreDevice identity so backup manifest device binding is enforced.
     details = devicectl_json(["device", "info", "details", "--device", args.device], timeout=45)
     stable_id, _ = extract_device_identity(details)
     device_fingerprint = hashlib.sha256(stable_id.encode("utf-8")).hexdigest()[:16] if stable_id else None
@@ -1076,7 +1345,6 @@ def cmd_reclaim(args: argparse.Namespace) -> int:
             )
         target_bid = app_bundle_id
 
-        # Safety check: refuse to overwrite/uninstall a pre-existing installed app we don't own.
         apps_json = devicectl_json(
             ["device", "info", "apps", "--include-all-apps", "--device", args.device],
             timeout=45,
@@ -1168,7 +1436,14 @@ def cmd_reclaim(args: argparse.Namespace) -> int:
         print("[4/4] Requesting normal full reboot to flush deferred APFS extents...", flush=True)
         run_cmd(["xcrun", "devicectl", "device", "reboot", "--device", args.device, "--style", "full"], timeout=45)
 
-    print(json.dumps({"status": "RECLAIM_COMPLETE", "bundle_id": target_bid, "waves": wave_results}, indent=2))
+    final_payload = {
+        "status": "RECLAIM_COMPLETE",
+        "tool_version": TOOL_VERSION,
+        "bundle_id": target_bid,
+        "waves": wave_results,
+    }
+    write_json_out(args.json_out, final_payload)
+    print(json.dumps(final_payload, indent=2))
     return 0
 
 
@@ -1199,14 +1474,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
         delta = summarize_storage_delta(before_snapshot, after_snapshot)
 
     backup_report = None
+    container_summary = None
     backup_ok = True
     if args.backup_manifest:
         manifest_path = Path(args.backup_manifest)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         backup_source = manifest.get("source") or "Library"
+        bundles = manifest.get("bundles", [])
         with tempfile.TemporaryDirectory(prefix="tvos-reclaim-verify-") as td:
             tmp_root = Path(td)
-            for bid in manifest.get("bundles", []):
+            for bid in bundles:
                 dest = tmp_root / bid
                 dest.mkdir(parents=True, exist_ok=True)
                 run_cmd(
@@ -1236,14 +1513,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 expected_device_identifier=device_fingerprint,
                 require_non_empty=True,
             )
+            container_summary = summarize_local_containers(tmp_root, bundles)
 
     result = {
         "status": "PASS" if (not temp_app_present and backup_ok) else "FAIL",
+        "tool_version": TOOL_VERSION,
         "temp_reclaim_app_present": temp_app_present,
         "installed_app_count": len(installed),
         "storage_delta": delta,
         "backup_verification": backup_report,
+        "container_summary": container_summary,
     }
+    write_json_out(args.json_out, result)
     print(json.dumps(result, indent=2))
     return 0 if result["status"] == "PASS" else 1
 
@@ -1256,13 +1537,20 @@ def build_parser() -> argparse.ArgumentParser:
             "using 100% Apple-public APIs and standard Xcode tools."
         ),
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {TOOL_VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # audit
-    p_audit = sub.add_parser("audit", help="Inspect Apple TV storage and all installed apps (read-only).")
+    p_audit = sub.add_parser("audit", help="Inspect Apple TV storage, installed apps, and optional app containers (read-only).")
     p_audit.add_argument("--device", required=True, help="CoreDevice identifier, name, or UUID for xcrun devicectl.")
     p_audit.add_argument("--udid", help="Optional device UDID override for pymobiledevice3 lockdown get.")
-    p_audit.add_argument("--json-out", help="Optional path to save audit JSON snapshot for later `verify`.")
+    p_audit.add_argument(
+        "--bundle-id",
+        action="append",
+        default=[],
+        help="Optional app bundle ID to inspect container file/cache size in batch (repeatable).",
+    )
+    p_audit.add_argument("--json-out", help="Optional path to write structured machine-readable audit JSON report.")
     p_audit.set_defaults(func=cmd_audit)
 
     # backup
@@ -1285,6 +1573,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Optional filename/path glob to exclude from backup manifest (repeatable, e.g. '*.img').",
     )
+    p_backup.add_argument("--json-out", help="Optional path to write structured backup & batch container summary JSON.")
     p_backup.set_defaults(func=cmd_backup)
 
     # build
@@ -1292,11 +1581,22 @@ def build_parser() -> argparse.ArgumentParser:
         "build",
         help="Compile the 100%% public-API tvOS reclaim utility (.app + .ipa) with layered Assets.car icons.",
     )
-    p_build.add_argument("--out", required=True, help="Output directory for build artifacts.")
+    p_build.add_argument(
+        "--out",
+        "--output",
+        dest="out",
+        required=True,
+        help="Output directory for build artifacts, or direct .ipa output file path.",
+    )
     p_build.add_argument("--bundle-id", default=DEFAULT_BUNDLE_ID, help=f"App bundle ID (default: {DEFAULT_BUNDLE_ID}).")
     p_build.add_argument("--display-name", default=DEFAULT_DISPLAY_NAME, help=f"Display name (default: {DEFAULT_DISPLAY_NAME}).")
     p_build.add_argument("--executable-name", default=DEFAULT_EXECUTABLE, help=f"Executable name (default: {DEFAULT_EXECUTABLE}).")
     p_build.add_argument("--min-os", default=DEFAULT_MIN_OS, help=f"Minimum tvOS version (default: {DEFAULT_MIN_OS}).")
+    p_build.add_argument(
+        "--incremental",
+        action="store_true",
+        help="Reuse unchanged Assets.car and arm64 binary via SHA-256 build stamps for fast incremental builds.",
+    )
     p_build.add_argument("--unsigned", action="store_true", help="Skip code signing and emit an unsigned .app/.ipa.")
     p_build.add_argument("--team-id", help="Optional Apple Developer Team ID (informational/metadata).")
     p_build.add_argument("--identity", help="Optional codesign signing identity (requires --profile when not --unsigned).")
@@ -1305,6 +1605,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--sign-cmd",
         help="Optional external signing command template supporting {unsigned_ipa}, {signed_ipa}, {app_bundle}.",
     )
+    p_build.add_argument("--json-out", help="Optional path to write structured build metadata JSON.")
     p_build.set_defaults(func=cmd_build)
 
     # reclaim
@@ -1348,6 +1649,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_reclaim.add_argument("--reboot", action="store_true", help="Request a normal full reboot after uninstall to flush APFS.")
     p_reclaim.add_argument("--keep-installed", action="store_true", help="Do not uninstall the temp reclaim app after completion.")
     p_reclaim.add_argument("--dry-run", action="store_true", help="Validate gates & print wave plan without touching any device.")
+    p_reclaim.add_argument("--json-out", help="Optional path to write structured reclaim plan or completion JSON.")
     p_reclaim.set_defaults(func=cmd_reclaim)
 
     # verify
@@ -1360,6 +1662,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--bundle-id", default=DEFAULT_BUNDLE_ID, help="Temporary reclaim app bundle ID to verify absent.")
     p_verify.add_argument("--before-json", help="Optional audit JSON captured prior to reclamation.")
     p_verify.add_argument("--backup-manifest", help="Optional Phase 0 manifest.json to re-verify against live device.")
+    p_verify.add_argument("--json-out", help="Optional path to write structured verification report JSON.")
     p_verify.set_defaults(func=cmd_verify)
 
     return parser
